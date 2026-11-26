@@ -6,7 +6,6 @@ authors = ["Frank Denis <github@pureftpd.org>"]
 edition = "2021"
 license = "ISC"
 repository = "https://github.com/jedisct1/rust-superboring"
-homepage = "https://github.com/jedisct1/rust-superboring"
 categories = ["wasm", "api-bindings", "cryptography"]
 keywords = ["boringssl", "boring", "cryptography", "rsa", "wasm"]
 readme = "README.md"
