@@ -295,6 +295,8 @@ mod wasi_crypto {
 }
 
 pub mod reexports {
+    #[cfg(feature = "fn-dsa")]
+    pub use fn_dsa;
     pub use hmac_sha256;
     pub use hmac_sha512;
     pub use ml_dsa;
@@ -2752,6 +2754,270 @@ pub mod mldsa {
     }
 }
 
+/// BoringSSL doesn't have FN-DSA, so this module mirrors the `mldsa` API.
+///
+/// FIPS 206 isn't out yet, so the key and signature formats may still change.
+#[cfg(feature = "fn-dsa")]
+pub mod fndsa {
+    use super::*;
+
+    use fn_dsa::{
+        hashed_vrfykey_from_signkey, hashed_vrfykey_from_vrfykey, sign_key_size, signature_size,
+        vrfy_key_size, CryptoRng, KeyPairGenerator, KeyPairGenerator1024, KeyPairGenerator512,
+        RngCore, RngError, SigningKey, SigningKey1024, SigningKey512, VerifyingKey,
+        VerifyingKey1024, VerifyingKey512, DOMAIN_NONE, FN_DSA_LOGN_1024, FN_DSA_LOGN_512,
+        HASH_ID_RAW,
+    };
+    use rand::Rng as _;
+
+    /// Lets `fn-dsa`, which still uses `rand_core` 0.6, get its randomness from `rand`.
+    struct FnDsaRng;
+
+    impl CryptoRng for FnDsaRng {}
+
+    impl RngCore for FnDsaRng {
+        fn next_u32(&mut self) -> u32 {
+            rand::rng().next_u32()
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            rand::rng().next_u64()
+        }
+
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            rand::rng().fill_bytes(dest)
+        }
+
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Algorithm {
+        FnDsa512,
+        FnDsa1024,
+    }
+
+    impl Algorithm {
+        const fn logn(&self) -> u32 {
+            match self {
+                Algorithm::FnDsa512 => FN_DSA_LOGN_512,
+                Algorithm::FnDsa1024 => FN_DSA_LOGN_1024,
+            }
+        }
+
+        #[must_use]
+        pub const fn public_key_bytes(&self) -> usize {
+            vrfy_key_size(self.logn())
+        }
+
+        #[must_use]
+        pub const fn private_key_bytes(&self) -> usize {
+            sign_key_size(self.logn())
+        }
+
+        #[must_use]
+        pub const fn signature_bytes(&self) -> usize {
+            signature_size(self.logn())
+        }
+    }
+
+    #[derive(Clone)]
+    enum VerifyingKeyInner {
+        FnDsa512(Box<VerifyingKey512>),
+        FnDsa1024(Box<VerifyingKey1024>),
+    }
+
+    #[derive(Clone)]
+    pub struct FnDsaPublicKey {
+        algorithm: Algorithm,
+        encoded: Vec<u8>,
+        inner: VerifyingKeyInner,
+    }
+
+    impl FnDsaPublicKey {
+        pub fn from_slice(
+            algorithm: Algorithm,
+            serialized_public_key: &[u8],
+        ) -> Result<Self, ErrorStack> {
+            let inner = match algorithm {
+                Algorithm::FnDsa512 => VerifyingKey512::decode(serialized_public_key)
+                    .map(|vk| VerifyingKeyInner::FnDsa512(Box::new(vk))),
+                Algorithm::FnDsa1024 => VerifyingKey1024::decode(serialized_public_key)
+                    .map(|vk| VerifyingKeyInner::FnDsa1024(Box::new(vk))),
+            }
+            .ok_or(ErrorStack::InvalidPublicKey)?;
+            Ok(FnDsaPublicKey {
+                algorithm,
+                encoded: serialized_public_key.to_vec(),
+                inner,
+            })
+        }
+
+        pub fn algorithm(&self) -> Algorithm {
+            self.algorithm
+        }
+
+        pub fn to_bytes(&self) -> Result<Vec<u8>, ErrorStack> {
+            Ok(self.encoded.clone())
+        }
+
+        pub fn verify(&self, msg: &[u8], signature: &[u8]) -> Result<(), ErrorStack> {
+            let ok = match &self.inner {
+                VerifyingKeyInner::FnDsa512(vk) => {
+                    vk.verify(signature, &DOMAIN_NONE, &HASH_ID_RAW, msg)
+                }
+                VerifyingKeyInner::FnDsa1024(vk) => {
+                    vk.verify(signature, &DOMAIN_NONE, &HASH_ID_RAW, msg)
+                }
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(ErrorStack::KeyError)
+            }
+        }
+    }
+
+    impl std::fmt::Debug for FnDsaPublicKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FnDsaPublicKey")
+                .field("algorithm", &self.algorithm)
+                .finish()
+        }
+    }
+
+    // FN-DSA keys are big, and debug builds ran out of WebAssembly stack when both key sizes were handled in the same function.
+    // For the same reason, decoding uses `match` instead of `?`, which would double the copies of the key on the stack.
+    fn keygen_with<KG: KeyPairGenerator + Default>(logn: u32, sk: &mut [u8], pk: &mut [u8]) {
+        KG::default().keygen(logn, &mut FnDsaRng, sk, pk)
+    }
+
+    fn verifying_key_with<SK: SigningKey>(encoded: &[u8], pk: &mut [u8]) -> Option<()> {
+        match SK::decode(encoded) {
+            Some(sk) => {
+                sk.to_verifying_key(pk);
+                Some(())
+            }
+            None => None,
+        }
+    }
+
+    // `fn-dsa` needs a mutable key to sign, so each signature decodes its own instead of sharing one behind a lock.
+    fn sign_with<SK: SigningKey>(encoded: &[u8], msg: &[u8], sig: &mut [u8]) -> Option<()> {
+        match SK::decode(encoded) {
+            Some(mut sk) => sk.sign(&mut FnDsaRng, &DOMAIN_NONE, &HASH_ID_RAW, msg, sig),
+            None => None,
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct FnDsaPrivateKey {
+        encoded: Vec<u8>,
+        public_key: FnDsaPublicKey,
+    }
+
+    impl FnDsaPrivateKey {
+        pub fn generate(
+            algorithm: Algorithm,
+        ) -> Result<(FnDsaPublicKey, FnDsaPrivateKey), ErrorStack> {
+            let mut sk = vec![0u8; algorithm.private_key_bytes()];
+            let mut pk = vec![0u8; algorithm.public_key_bytes()];
+            match algorithm {
+                Algorithm::FnDsa512 => {
+                    keygen_with::<KeyPairGenerator512>(algorithm.logn(), &mut sk, &mut pk)
+                }
+                Algorithm::FnDsa1024 => {
+                    keygen_with::<KeyPairGenerator1024>(algorithm.logn(), &mut sk, &mut pk)
+                }
+            }
+            let pubkey = FnDsaPublicKey::from_slice(algorithm, &pk)?;
+            let privkey = FnDsaPrivateKey {
+                encoded: sk,
+                public_key: pubkey.clone(),
+            };
+            Ok((pubkey, privkey))
+        }
+
+        /// Imports a private key in the format used by the `fn-dsa` crate.
+        pub fn from_slice(
+            algorithm: Algorithm,
+            serialized_private_key: &[u8],
+        ) -> Result<Self, ErrorStack> {
+            let mut pk = vec![0u8; algorithm.public_key_bytes()];
+            match algorithm {
+                Algorithm::FnDsa512 => {
+                    verifying_key_with::<SigningKey512>(serialized_private_key, &mut pk)
+                }
+                Algorithm::FnDsa1024 => {
+                    verifying_key_with::<SigningKey1024>(serialized_private_key, &mut pk)
+                }
+            }
+            .ok_or(ErrorStack::InvalidPrivateKey)?;
+            // `fn-dsa` doesn't check that the public key hash stored in the private key is right.
+            if hashed_vrfykey_from_signkey(serialized_private_key)
+                != hashed_vrfykey_from_vrfykey(&pk)
+            {
+                return Err(ErrorStack::InvalidPrivateKey);
+            }
+            let privkey = FnDsaPrivateKey {
+                encoded: serialized_private_key.to_vec(),
+                public_key: FnDsaPublicKey::from_slice(algorithm, &pk)?,
+            };
+            // Some broken keys still get through, and would only fail later when signing, so try a signature now.
+            let signature = privkey.sign(&[])?;
+            privkey
+                .public_key
+                .verify(&[], &signature)
+                .map_err(|_| ErrorStack::InvalidPrivateKey)?;
+            Ok(privkey)
+        }
+
+        pub fn public_key(&self) -> Result<FnDsaPublicKey, ErrorStack> {
+            Ok(self.public_key.clone())
+        }
+
+        pub fn algorithm(&self) -> Algorithm {
+            self.public_key.algorithm
+        }
+
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.encoded
+        }
+
+        pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, ErrorStack> {
+            let mut signature = vec![0u8; self.algorithm().signature_bytes()];
+            match self.algorithm() {
+                Algorithm::FnDsa512 => {
+                    sign_with::<SigningKey512>(&self.encoded, msg, &mut signature)
+                }
+                Algorithm::FnDsa1024 => {
+                    sign_with::<SigningKey1024>(&self.encoded, msg, &mut signature)
+                }
+            }
+            .ok_or(ErrorStack::InvalidPrivateKey)?;
+            Ok(signature)
+        }
+    }
+
+    impl std::fmt::Debug for FnDsaPrivateKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FnDsaPrivateKey")
+                .field("algorithm", &self.algorithm())
+                .field("key", &"[redacted]")
+                .finish()
+        }
+    }
+
+    impl Drop for FnDsaPrivateKey {
+        fn drop(&mut self) {
+            self.encoded.fill(0);
+        }
+    }
+}
+
 #[test]
 fn test_rsa_pkcs1() {
     let sk = Rsa::generate(2048).unwrap();
@@ -3255,5 +3521,151 @@ fn test_mldsa_public_key_bytes_roundtrip() {
         }
         assert!(MlDsaPublicKey::from_slice(algorithm, &pk_bytes[1..]).is_err());
         assert!(MlDsaPublicKey::from_slice(algorithm, &[]).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "fn-dsa"))]
+mod fndsa_tests {
+    use super::fndsa::*;
+    use super::ErrorStack;
+
+    const FNDSA_ALGORITHMS: [Algorithm; 2] = [Algorithm::FnDsa512, Algorithm::FnDsa1024];
+
+    #[test]
+    fn test_fndsa_sign_verify() {
+        for algorithm in FNDSA_ALGORITHMS {
+            let (pk, sk) = FnDsaPrivateKey::generate(algorithm).unwrap();
+            let mut sig = sk.sign(b"hello world").unwrap();
+            assert_eq!(sig.len(), algorithm.signature_bytes());
+            pk.verify(b"hello world", &sig).unwrap();
+
+            assert!(pk.verify(b"another message", &sig).is_err());
+            sig[100] ^= 1;
+            assert!(pk.verify(b"hello world", &sig).is_err());
+            assert!(pk.verify(b"hello world", &sig[..sig.len() - 1]).is_err());
+            assert!(pk.verify(b"hello world", &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn test_fndsa_signatures_are_randomized() {
+        let (pk, sk) = FnDsaPrivateKey::generate(Algorithm::FnDsa512).unwrap();
+        let sig1 = sk.sign(b"hedged").unwrap();
+        let sig2 = sk.sign(b"hedged").unwrap();
+        assert_ne!(sig1, sig2);
+        pk.verify(b"hedged", &sig1).unwrap();
+        pk.verify(b"hedged", &sig2).unwrap();
+    }
+
+    #[test]
+    fn test_fndsa_algorithm_sizes() {
+        assert_eq!(Algorithm::FnDsa512.public_key_bytes(), 897);
+        assert_eq!(Algorithm::FnDsa512.private_key_bytes(), 1345);
+        assert_eq!(Algorithm::FnDsa512.signature_bytes(), 666);
+        assert_eq!(Algorithm::FnDsa1024.public_key_bytes(), 1793);
+        assert_eq!(Algorithm::FnDsa1024.private_key_bytes(), 2369);
+        assert_eq!(Algorithm::FnDsa1024.signature_bytes(), 1280);
+    }
+
+    #[test]
+    fn test_fndsa_public_key_bytes_roundtrip() {
+        for algorithm in FNDSA_ALGORITHMS {
+            let (pk, sk) = FnDsaPrivateKey::generate(algorithm).unwrap();
+            let sig = sk.sign(b"roundtrip test").unwrap();
+
+            let pk_bytes = pk.to_bytes().unwrap();
+            assert_eq!(pk_bytes.len(), algorithm.public_key_bytes());
+
+            let pk2 = FnDsaPublicKey::from_slice(algorithm, &pk_bytes).unwrap();
+            assert_eq!(pk2.algorithm(), algorithm);
+            assert_eq!(pk2.to_bytes().unwrap(), pk_bytes);
+            pk2.verify(b"roundtrip test", &sig).unwrap();
+
+            for other in FNDSA_ALGORITHMS {
+                if other != algorithm {
+                    assert!(FnDsaPublicKey::from_slice(other, &pk_bytes).is_err());
+                }
+            }
+            assert!(FnDsaPublicKey::from_slice(algorithm, &pk_bytes[1..]).is_err());
+            assert!(
+                FnDsaPublicKey::from_slice(algorithm, &[pk_bytes.clone(), vec![0]].concat())
+                    .is_err()
+            );
+            assert!(FnDsaPublicKey::from_slice(algorithm, &[]).is_err());
+            let out_of_range = [&pk_bytes[..1], &vec![0xff; pk_bytes.len() - 1]].concat();
+            assert!(FnDsaPublicKey::from_slice(algorithm, &out_of_range).is_err());
+        }
+    }
+
+    #[test]
+    fn test_fndsa_private_key_bytes_roundtrip() {
+        for algorithm in FNDSA_ALGORITHMS {
+            let (pk, sk) = FnDsaPrivateKey::generate(algorithm).unwrap();
+            assert_eq!(sk.as_bytes().len(), algorithm.private_key_bytes());
+
+            let sk2 = FnDsaPrivateKey::from_slice(algorithm, sk.as_bytes()).unwrap();
+            assert_eq!(sk2.algorithm(), algorithm);
+            assert_eq!(sk2.as_bytes(), sk.as_bytes());
+            assert_eq!(
+                sk2.public_key().unwrap().to_bytes().unwrap(),
+                pk.to_bytes().unwrap()
+            );
+            pk.verify(b"roundtrip", &sk2.sign(b"roundtrip").unwrap())
+                .unwrap();
+
+            let sk3 = sk.clone();
+            pk.verify(b"cloned", &sk3.sign(b"cloned").unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_fndsa_invalid_private_keys() {
+        for algorithm in FNDSA_ALGORITHMS {
+            let (_, sk) = FnDsaPrivateKey::generate(algorithm).unwrap();
+            let sk = sk.as_bytes();
+            let hash_start = sk.len() - 64;
+            let mut wrong_hash = sk.to_vec();
+            wrong_hash[hash_start] ^= 1;
+            // `fn-dsa` accepts a key whose `F` (the bytes right before the hash) is negated or zeroed, but it can't sign.
+            let f_range = match algorithm {
+                Algorithm::FnDsa512 => hash_start - 512..hash_start,
+                Algorithm::FnDsa1024 => hash_start - 1024..hash_start,
+            };
+            let mut negated_f = sk.to_vec();
+            for byte in &mut negated_f[f_range.clone()] {
+                *byte = (*byte as i8).wrapping_neg() as u8;
+            }
+            let mut zero_f = sk.to_vec();
+            zero_f[f_range].fill(0);
+
+            for (case, raw) in [
+                ("empty", vec![]),
+                ("no public key hash", sk[..hash_start].to_vec()),
+                ("wrong public key hash", wrong_hash),
+                ("negated F", negated_f),
+                ("zero F", zero_f),
+            ] {
+                assert!(
+                    matches!(
+                        FnDsaPrivateKey::from_slice(algorithm, &raw),
+                        Err(ErrorStack::InvalidPrivateKey)
+                    ),
+                    "{algorithm:?}: {case}"
+                );
+            }
+            for other in FNDSA_ALGORITHMS {
+                if other != algorithm {
+                    assert!(FnDsaPrivateKey::from_slice(other, sk).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fndsa_debug_redacts_private_key() {
+        let (_, sk) = FnDsaPrivateKey::generate(Algorithm::FnDsa512).unwrap();
+        let repr = format!("{:?}", sk);
+        assert!(repr.contains("redacted"));
+        assert!(!repr.contains(&format!("{:?}", &sk.as_bytes()[1..9])));
     }
 }

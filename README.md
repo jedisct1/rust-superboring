@@ -36,6 +36,8 @@ cargo zigbuild --target=x86_64-unknown-linux-musl
 
 - RSA operations: key generation (512 to 16384 bits), import/export (DER/PEM, PKCS1/PKCS8), encryption/decryption (raw, PKCS1v15, and OAEP with SHA-1 for both the label hash and MGF1, as with BoringSSL's `Padding::PKCS1_OAEP`), signatures (PKCS1v15 and PSS with SHA-256/384/512, with any of these for MGF1)
 - ML-DSA post-quantum signatures: ML-DSA-44, ML-DSA-65 and ML-DSA-87, with key generation from random or seed, public key serialization, signing and verification
+- FN-DSA post-quantum signatures, with the optional `fn-dsa` feature: FN-DSA-512 and FN-DSA-1024, with key generation, key import and export, signing and verification.
+  FIPS 206 isn't published yet, so keys and signatures use the encodings of the `fn-dsa` crate, which may still change.
 - AES key wrap: RFC 3394 key wrapping with AES-128 and AES-256
 - AES-GCM: authenticated encryption with AES-128-GCM and AES-256-GCM, with streaming support and additional authenticated data
 - Hash functions: SHA-256, SHA-384, SHA-512 (via `MessageDigest`)
